@@ -1,0 +1,9 @@
+opencv-python
+imageio-ffmpeg
+torch
+torchvision
+numpy
+Pillow
+lpips
+matplotlib
+psutil
