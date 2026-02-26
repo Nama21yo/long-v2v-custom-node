@@ -1,9 +1,26 @@
-opencv-python
-imageio-ffmpeg
-torch
-torchvision
-numpy
-Pillow
-lpips
-matplotlib
-psutil
+# ComfyUI-LongV2V dependencies
+# Install with:  pip install -r requirements.txt
+
+# Core video I/O
+opencv-python>=4.7.0
+imageio-ffmpeg>=0.4.9
+
+# Tensor / array
+torch>=2.0.0
+torchvision>=0.15.0
+numpy>=1.24.0
+
+# Image handling
+Pillow>=9.5.0
+
+# System memory detection
+psutil>=5.9.0
+
+# Quality analysis (optional – only required for LPIPSAnalyzer)
+lpips>=0.1.4
+
+# Visualisation (optional – only required for QualityVisualizer)
+matplotlib>=3.7.0
+
+# Fast single-video loading (optional – only required for LoadVideoSingleton)
+# decord>=0.6.0
