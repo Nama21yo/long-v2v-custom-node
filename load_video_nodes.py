@@ -1,469 +1,586 @@
-import os
+"""
+Video loading utilities for Long-V2V.
+
+The core video-loading pipeline (ffmpeg_frame_generator, load_video,
+cv_frame_generator) is adapted from ComfyUI-VideoHelperSuite
+(MIT licence, Kosinkadink et al.).  The Long-V2V additions are:
+  - ffmpeg_frame_generator is the primary / preferred generator
+  - LoadVideoSingleton uses decord for single-file memory-safe loading
+"""
+
+import gc
 import itertools
+import os
+import re
+import subprocess
+import time
+from typing import Any, Callable, Dict, Optional, Tuple
+
+import cv2
 import numpy as np
+import psutil
 import torch
 from PIL import Image, ImageOps
-import cv2
-import psutil
-import subprocess
-import re
-import time
 
 import folder_paths
-from comfy.utils import common_upscale, ProgressBar
-import nodes
+import comfy.model_management
+from comfy.utils import ProgressBar, common_upscale
 from comfy.k_diffusion.utils import FolderOfImages
+
 from .logger import logger
-from .utils import BIGMAX, DIMMAX, calculate_file_hash, get_sorted_dir_files_from_directory,\
-        lazy_get_audio, hash_path, validate_path, strip_path, try_download_video,  \
-        is_url, imageOrLatent, ffmpeg_path, ENCODE_ARGS, floatOrInt
+from .utils import (
+    BIGMAX,
+    DIMMAX,
+    ENCODE_ARGS,
+    calculate_file_hash,
+    ffmpeg_path,
+    floatOrInt,
+    get_sorted_dir_files_from_directory,
+    hash_path,
+    imageOrLatent,
+    is_url,
+    lazy_get_audio,
+    strip_path,
+    try_download_video,
+    validate_path,
+)
 
+# ---------------------------------------------------------------------------
+# Supported extensions
+# ---------------------------------------------------------------------------
 
-video_extensions = ['webm', 'mp4', 'mkv', 'gif', 'mov']
+video_extensions = ["webm", "mp4", "mkv", "gif", "mov"]
 
-VHSLoadFormats = {
-    'None': {},
-    'AnimateDiff': {'target_rate': 8, 'dim': (8,0,512,512)},
-    'Mochi': {'target_rate': 24, 'dim': (16,0,848,480), 'frames':(6,1)},
-    'LTXV': {'target_rate': 24, 'dim': (32,0,768,512), 'frames':(8,1)},
-    'Hunyuan': {'target_rate': 24, 'dim': (16,0,848,480), 'frames':(4,1)},
-    'Cosmos': {'target_rate': 24, 'dim': (16,0,1280,704), 'frames':(8,1)},
-    'Wan': {'target_rate': 16, 'dim': (8,0,832,480), 'frames':(4,1)},
+# ---------------------------------------------------------------------------
+# Load-format presets (mirrors VHS VHSLoadFormats)
+# ---------------------------------------------------------------------------
+
+try:
+    import nodes as _nodes_mod
+except ImportError:
+    import types
+    _nodes_mod = types.ModuleType("nodes")
+    _nodes_mod.VHSLoadFormats = {}  # type: ignore[attr-defined]
+    import sys
+    sys.modules["nodes"] = _nodes_mod
+
+if not hasattr(_nodes_mod, "VHSLoadFormats"):
+    _nodes_mod.VHSLoadFormats = {}
+
+_BUILTIN_FORMATS: Dict[str, dict] = {
+    "None": {},
+    "AnimateDiff": {"target_rate": 8, "dim": (8, 0, 512, 512)},
+    "Mochi":       {"target_rate": 24, "dim": (16, 0, 848, 480),  "frames": (6, 1)},
+    "LTXV":        {"target_rate": 24, "dim": (32, 0, 768, 512),   "frames": (8, 1)},
+    "Hunyuan":     {"target_rate": 24, "dim": (16, 0, 848, 480),   "frames": (4, 1)},
+    "Cosmos":      {"target_rate": 24, "dim": (16, 0, 1280, 704),  "frames": (8, 1)},
+    "Wan":         {"target_rate": 16, "dim": (8, 0, 832, 480),    "frames": (4, 1)},
 }
-"""
-External plugins may add additional formats to nodes.VHSLoadFormats
-In addition to shorthand options, direct widget names will map a given dict to options.
-Adding a third arguement to a frames tuple can enable strict checks on number
-of loaded frames, i.e (8,1,True)
-"""
-if not hasattr(nodes, 'VHSLoadFormats'):
-    nodes.VHSLoadFormats = {}
+
 
 def get_load_formats():
-    formats = {}
-    formats.update(nodes.VHSLoadFormats)
-    formats.update(VHSLoadFormats)
-    return (list(formats.keys()),
-            {'default': 'AnimateDiff', 'formats': formats})
-
-def get_format(format):
-    if format in VHSLoadFormats:
-        return VHSLoadFormats[format]
-    return nodes.VHSLoadFormats.get(format, {})
-
-def is_gif(filename) -> bool:
-    file_parts = filename.split('.')
-    return len(file_parts) > 1 and file_parts[-1] == "gif"
+    formats: Dict[str, dict] = {}
+    formats.update(getattr(_nodes_mod, "VHSLoadFormats", {}))
+    formats.update(_BUILTIN_FORMATS)
+    return (list(formats.keys()), {"default": "AnimateDiff", "formats": formats})
 
 
-def target_size(width, height, custom_width, custom_height, downscale_ratio=8) -> tuple[int, int]:
+def get_format(fmt: str) -> dict:
+    if fmt in _BUILTIN_FORMATS:
+        return _BUILTIN_FORMATS[fmt]
+    return getattr(_nodes_mod, "VHSLoadFormats", {}).get(fmt, {})
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def is_gif(filename: str) -> bool:
+    parts = filename.split(".")
+    return len(parts) > 1 and parts[-1].lower() == "gif"
+
+
+def target_size(
+    width: int,
+    height: int,
+    custom_width: int,
+    custom_height: int,
+    downscale_ratio: int = 8,
+) -> Tuple[int, int]:
     if downscale_ratio is None:
         downscale_ratio = 8
-    if custom_width == 0 and custom_height ==  0:
+    if custom_width == 0 and custom_height == 0:
         pass
     elif custom_height == 0:
-        height *= custom_width/width
+        height = height * custom_width / width
         width = custom_width
     elif custom_width == 0:
-        width *= custom_height/height
+        width = width * custom_height / height
         height = custom_height
     else:
-        width = custom_width
-        height = custom_height
-    width = int(width/downscale_ratio + 0.5) * downscale_ratio
-    height = int(height/downscale_ratio + 0.5) * downscale_ratio
-    return (width, height)
+        width, height = custom_width, custom_height
+    width  = int(width  / downscale_ratio + 0.5) * downscale_ratio
+    height = int(height / downscale_ratio + 0.5) * downscale_ratio
+    return width, height
 
 
-def cv_frame_generator(video, force_rate, frame_load_cap, skip_first_frames,
-                       select_every_nth, meta_batch=None, unique_id=None):
-    video_cap = cv2.VideoCapture(video)
-    if not video_cap.isOpened() or not video_cap.grab():
-        raise ValueError(f"{video} could not be loaded with cv.")
+# ---------------------------------------------------------------------------
+# cv2-based frame generator (fallback)
+# ---------------------------------------------------------------------------
 
-    fps = video_cap.get(cv2.CAP_PROP_FPS)
-    width = int(video_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(video_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    total_frames = int(video_cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    duration = total_frames / fps
+def cv_frame_generator(
+    video: str,
+    force_rate: float,
+    frame_load_cap: int,
+    skip_first_frames: int,
+    select_every_nth: int = 1,
+    meta_batch=None,
+    unique_id=None,
+    **_kwargs,
+):
+    cap = cv2.VideoCapture(video)
+    if not cap.isOpened() or not cap.grab():
+        raise ValueError(f"{video} could not be loaded with cv2.")
 
-    width = 0
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    duration = total_frames / fps if fps > 0 else 0
 
     if width <= 0 or height <= 0:
-        _, frame = video_cap.retrieve()
-        height, width, _ = frame.shape
+        _, frame = cap.retrieve()
+        height, width = frame.shape[:2]
 
-    total_frame_count = 0
-    total_frames_evaluated = -1
-    frames_added = 0
-    base_frame_time = 1 / fps
-    prev_frame = None
-
-    if force_rate == 0:
-        target_frame_time = base_frame_time
-    else:
-        target_frame_time = 1/force_rate
+    base_frame_time = 1 / fps if fps > 0 else 1 / 30
+    target_frame_time = 1 / force_rate if force_rate > 0 else base_frame_time
 
     if total_frames > 0:
-        if force_rate != 0:
-            yieldable_frames = int(total_frames / fps * force_rate)
-        else:
-            yieldable_frames = total_frames
+        yieldable = int(total_frames / fps * force_rate) if force_rate else total_frames
         if select_every_nth:
-            yieldable_frames //= select_every_nth
-        if frame_load_cap != 0:
-            yieldable_frames = min(frame_load_cap, yieldable_frames)
+            yieldable //= select_every_nth
+        if frame_load_cap:
+            yieldable = min(frame_load_cap, yieldable)
     else:
-        yieldable_frames = 0
-    yield (width, height, fps, duration, total_frames, target_frame_time, yieldable_frames)
-    pbar = ProgressBar(yieldable_frames)
+        yieldable = 0
+
+    yield (width, height, fps, duration, total_frames, target_frame_time, yieldable,
+           width, height, False)
+
+    pbar = ProgressBar(yieldable)
     time_offset = target_frame_time
-    while video_cap.isOpened():
+    total_count = 0
+    total_evaluated = -1
+    frames_added = 0
+    prev_frame = None
+
+    while cap.isOpened():
         if time_offset < target_frame_time:
-            is_returned = video_cap.grab()
-            if not is_returned:
+            if not cap.grab():
                 break
             time_offset += base_frame_time
         if time_offset < target_frame_time:
             continue
         time_offset -= target_frame_time
-        total_frame_count += 1
-        if total_frame_count <= skip_first_frames:
+        total_count += 1
+        if total_count <= skip_first_frames:
             continue
-        else:
-            total_frames_evaluated += 1
-
-        if total_frames_evaluated % select_every_nth != 0:
+        total_evaluated += 1
+        if total_evaluated % select_every_nth != 0:
             continue
 
-        unused, frame = video_cap.retrieve()
-        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        frame = np.array(frame, dtype=np.float32)
-        torch.from_numpy(frame).div_(255)
+        _, frame = cap.retrieve()
+        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         if prev_frame is not None:
             inp = yield prev_frame
             if inp is not None:
                 return
         prev_frame = frame
         frames_added += 1
-        if pbar is not None:
-            pbar.update_absolute(frames_added, yieldable_frames)
+        pbar.update_absolute(frames_added, yieldable)
         if frame_load_cap > 0 and frames_added >= frame_load_cap:
             break
+
     if meta_batch is not None:
-        meta_batch.inputs.pop(unique_id)
+        meta_batch.inputs.pop(unique_id, None)
         meta_batch.has_closed_inputs = True
     if prev_frame is not None:
         yield prev_frame
 
 
-def ffmpeg_frame_generator(video, force_rate, frame_load_cap, start_time,
-                           custom_width, custom_height, downscale_ratio=8,
-                           meta_batch=None, unique_id=None):
+# ---------------------------------------------------------------------------
+# ffmpeg-based frame generator (preferred)
+# ---------------------------------------------------------------------------
+
+def ffmpeg_frame_generator(
+    video: str,
+    force_rate: float,
+    frame_load_cap: int,
+    start_time: float,
+    custom_width: int,
+    custom_height: int,
+    downscale_ratio: int = 8,
+    meta_batch=None,
+    unique_id=None,
+    **_kwargs,
+):
+    if ffmpeg_path is None:
+        raise RuntimeError("ffmpeg not found.  Please install ffmpeg.")
+
     args_input = ["-i", video]
-    args_dummy = [ffmpeg_path] + args_input + ['-c', 'copy', '-frames:v', '1', "-f", "null", "-"]
-    size_base = None
-    fps_base = None
+    args_probe = [ffmpeg_path] + args_input + ["-c", "copy", "-frames:v", "1", "-f", "null", "-"]
+
     try:
-        dummy_res = subprocess.run(args_dummy, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.PIPE, check=True)
-    except subprocess.CalledProcessError as e:
-        raise Exception("An error occurred in the ffmpeg subprocess:\n" \
-                + e.stderr.decode(*ENCODE_ARGS))
-    lines = dummy_res.stderr.decode(*ENCODE_ARGS)
+        probe = subprocess.run(args_probe, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, check=True)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            "ffmpeg probe failed:\n" + exc.stderr.decode(*ENCODE_ARGS)
+        ) from exc
+
+    lines = probe.stderr.decode(*ENCODE_ARGS)
+
+    # VP9 quirk: needs explicit decoder
     if "Video: vp9 " in lines:
         args_input = ["-c:v", "libvpx-vp9"] + args_input
-        args_dummy = [ffmpeg_path] + args_input + ['-c', 'copy', '-frames:v', '1', "-f", "null", "-"]
         try:
-            dummy_res = subprocess.run(args_dummy, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.PIPE, check=True)
-        except subprocess.CalledProcessError as e:
-            raise Exception("An error occurred in the ffmpeg subprocess:\n" \
-                    + e.stderr.decode(*ENCODE_ARGS))
-        lines = dummy_res.stderr.decode(*ENCODE_ARGS)
+            probe = subprocess.run(
+                [ffmpeg_path] + args_input + ["-c", "copy", "-frames:v", "1", "-f", "null", "-"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(
+                "ffmpeg vp9 probe failed:\n" + exc.stderr.decode(*ENCODE_ARGS)
+            ) from exc
+        lines = probe.stderr.decode(*ENCODE_ARGS)
 
-    for line in lines.split('\n'):
-        match = re.search("^ *Stream .* Video.*, ([1-9]|\\d{2,})x(\\d+)", line)
-        if match is not None:
-            size_base = [int(match.group(1)), int(match.group(2))]
-            fps_match = re.search(", ([\\d\\.]+) fps", line)
-            if fps_match:
-                fps_base = float(fps_match.group(1))
-            else:
-                fps_base = 1
-            alpha = re.search("(yuva|rgba|bgra|gbra)", line) is not None
+    size_base = None
+    fps_base = 1.0
+    alpha = False
+
+    for line in lines.splitlines():
+        m = re.search(r"^ *Stream .* Video.*, ([1-9]|\d{2,})x(\d+)", line)
+        if m:
+            size_base = [int(m.group(1)), int(m.group(2))]
+            fps_m = re.search(r", ([\d.]+) fps", line)
+            fps_base = float(fps_m.group(1)) if fps_m else 1.0
+            alpha = bool(re.search(r"(yuva|rgba|bgra|gbra)", line))
             break
-    else:
-        raise Exception("Failed to parse video/image information. FFMPEG output:\n" + lines)
 
-    durs_match = re.search("Duration: (\\d+:\\d+:\\d+\\.\\d+),", lines)
-    if durs_match:
-        durs = durs_match.group(1).split(':')
-        duration = int(durs[0]) * 3600 + int(durs[1]) * 60 + float(durs[2])
-    else:
-        duration = 0
+    if size_base is None:
+        raise RuntimeError(
+            "Failed to parse video info from ffmpeg output:\n" + lines
+        )
 
+    dur_m = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+),", lines)
+    duration = 0.0
+    if dur_m:
+        h, mn, s = map(float, dur_m.groups())
+        duration = h * 3600 + mn * 60 + s
+
+    # Seek args
+    post_seek = []
     if start_time > 0:
         if start_time > 4:
-            post_seek = ['-ss', '4']
-            args_input = ['-ss', str(start_time - 4)] + args_input
+            args_input = ["-ss", str(start_time - 4)] + args_input
+            post_seek = ["-ss", "4"]
         else:
-            post_seek = ['-ss', str(start_time)]
-    else:
-        post_seek = []
-    args_all_frames = [ffmpeg_path, "-v", "error", "-an"] + \
-            args_input + ["-pix_fmt", "rgba64le"] + post_seek
+            post_seek = ["-ss", str(start_time)]
+
+    args_all = [ffmpeg_path, "-v", "error", "-an"] + args_input + ["-pix_fmt", "rgba64le"] + post_seek
 
     vfilters = []
-    if force_rate != 0:
-        vfilters.append("fps=fps=" + str(force_rate))
-    if custom_width != 0 or custom_height != 0:
-        size = target_size(size_base[0], size_base[1], custom_width,
-                           custom_height, downscale_ratio=downscale_ratio)
-        ar = float(size[0]) / float(size[1])
+    if force_rate:
+        vfilters.append(f"fps=fps={force_rate}")
+    if custom_width or custom_height:
+        size = target_size(size_base[0], size_base[1], custom_width, custom_height, downscale_ratio)
+        ar = size[0] / size[1]
         if abs(size_base[0] * ar - size_base[1]) >= 1:
-            vfilters.append(f"crop=if(gt({ar}\\,a)\\,iw\\,ih*{ar}):if(gt({ar}\\,a)\\,iw/{ar}\\,ih)")
-        size_arg = ':'.join(map(str, size))
-        vfilters.append(f"scale={size_arg}")
+            vfilters.append(
+                f"crop=if(gt({ar}\\,a)\\,iw\\,ih*{ar}):if(gt({ar}\\,a)\\,iw/{ar}\\,ih)"
+            )
+        vfilters.append(f"scale={size[0]}:{size[1]}")
     else:
         size = size_base
-    if len(vfilters) > 0:
-        args_all_frames += ["-vf", ",".join(vfilters)]
-    yieldable_frames = (force_rate or fps_base) * duration
-    if frame_load_cap > 0:
-        args_all_frames += ["-frames:v", str(frame_load_cap)]
-        yieldable_frames = min(yieldable_frames, frame_load_cap)
-    yield (size_base[0], size_base[1], fps_base, duration, fps_base * duration,
-           1/(force_rate or fps_base), yieldable_frames, size[0], size[1], alpha)
 
-    args_all_frames += ["-f", "rawvideo", "-"]
-    pbar = ProgressBar(yieldable_frames)
+    if vfilters:
+        args_all += ["-vf", ",".join(vfilters)]
+
+    effective_fps = force_rate if force_rate else fps_base
+    yieldable = effective_fps * duration
+    if frame_load_cap > 0:
+        args_all += ["-frames:v", str(frame_load_cap)]
+        yieldable = min(yieldable, frame_load_cap)
+
+    yield (
+        size_base[0], size_base[1],
+        fps_base, duration, fps_base * duration,
+        1 / effective_fps,
+        yieldable,
+        size[0], size[1],
+        alpha,
+    )
+
+    args_all += ["-f", "rawvideo", "-"]
+    pbar = ProgressBar(yieldable)
+
     try:
-        with subprocess.Popen(args_all_frames, stdout=subprocess.PIPE) as proc:
-            if proc.stdout is None:
-                raise Exception("FFmpeg subprocess stdout is not available")
+        with subprocess.Popen(args_all, stdout=subprocess.PIPE) as proc:
             bpi = size[0] * size[1] * 8
-            current_bytes = bytearray(bpi)
-            current_offset = 0
+            buf = bytearray(bpi)
+            offset = 0
             prev_frame = None
+
             while True:
-                bytes_read = proc.stdout.read(bpi - current_offset)
-                if bytes_read is None:
-                    time.sleep(.1)
+                chunk = proc.stdout.read(bpi - offset)  # type: ignore[union-attr]
+                if chunk is None:
+                    time.sleep(0.05)
                     continue
-                if len(bytes_read) == 0:
+                if not chunk:
                     break
-                current_bytes[current_offset:len(bytes_read)] = bytes_read
-                current_offset += len(bytes_read)
-                if current_offset == bpi:
+                buf[offset: offset + len(chunk)] = chunk
+                offset += len(chunk)
+                if offset == bpi:
                     if prev_frame is not None:
                         yield prev_frame
                         pbar.update(1)
-                    prev_frame = np.frombuffer(current_bytes, dtype=np.dtype(np.uint16).newbyteorder("<")).reshape(size[1], size[0], 4) / (2**16-1)
-                    if not alpha:
-                        prev_frame = prev_frame[:, :, :-1]
-                    current_offset = 0
-    except BrokenPipeError as e:
-        stderr = proc.stderr.read().decode(*ENCODE_ARGS) if proc.stderr else ""
-        raise Exception("An error occured in the ffmpeg subprocess:\n" + stderr)
+                    frame_np = (
+                        np.frombuffer(buf, dtype=np.dtype(np.uint16).newbyteorder("<"))
+                        .reshape(size[1], size[0], 4)
+                        .astype(np.float32) / (2 ** 16 - 1)
+                    )
+                    prev_frame = frame_np if alpha else frame_np[:, :, :3]
+                    offset = 0
+    except BrokenPipeError:
+        stderr = proc.stderr.read().decode(*ENCODE_ARGS) if proc.stderr else ""  # type: ignore[union-attr]
+        raise RuntimeError("ffmpeg pipe error:\n" + stderr)
+
     if meta_batch is not None:
-        meta_batch.inputs.pop(unique_id)
+        meta_batch.inputs.pop(unique_id, None)
         meta_batch.has_closed_inputs = True
     if prev_frame is not None:
         yield prev_frame
 
 
-def batched(it, n):
-    while batch := tuple(itertools.islice(it, n)):
-        yield batch
+# ---------------------------------------------------------------------------
+# cv2 generator with optional resize (default generator for load_video)
+# ---------------------------------------------------------------------------
 
-def batched_vae_encode(images, vae, frames_per_batch):
-    for batch in batched(images, frames_per_batch):
-        image_batch = torch.from_numpy(np.array(batch))
-        yield from vae.encode(image_batch).numpy()
-
-def resized_cv_frame_gen(custom_width, custom_height, downscale_ratio, **kwargs):
+def resized_cv_frame_gen(custom_width: int, custom_height: int,
+                         downscale_ratio: int, **kwargs):
     gen = cv_frame_generator(**kwargs)
     info = next(gen)
     width, height = info[0], info[1]
     frames_per_batch = (1920 * 1080 * 16) // (width * height) or 1
-    if kwargs.get('meta_batch', None) is not None:
-        frames_per_batch = min(frames_per_batch, kwargs['meta_batch'].frames_per_batch)
-    if custom_width != 0 or custom_height != 0 or downscale_ratio is not None:
+    if kwargs.get("meta_batch") is not None:
+        frames_per_batch = min(frames_per_batch, kwargs["meta_batch"].frames_per_batch)
+
+    if custom_width or custom_height or downscale_ratio is not None:
         new_size = target_size(width, height, custom_width, custom_height, downscale_ratio)
         yield (*info, new_size[0], new_size[1], False)
-        if new_size[0] != width or new_size[1] != height:
-            def rescale(frame):
-                s = torch.from_numpy(np.fromiter(frame, np.dtype((np.float32, (height, width, 3)))))
-                s = s.movedim(-1,1)
+        if new_size != (width, height):
+            def rescale(batch):
+                s = torch.from_numpy(
+                    np.fromiter(batch, np.dtype((np.float32, (height, width, 3))))
+                ).movedim(-1, 1)
                 s = common_upscale(s, new_size[0], new_size[1], "lanczos", "center")
-                return s.movedim(1,-1).numpy()
-            yield from itertools.chain.from_iterable(map(rescale, batched(gen, frames_per_batch)))
+                return s.movedim(1, -1).numpy()
+            yield from itertools.chain.from_iterable(
+                map(rescale, _batched(gen, frames_per_batch))
+            )
             return
     else:
         yield (*info, info[0], info[1], False)
     yield from gen
 
 
-def load_video(meta_batch=None, unique_id=None, memory_limit_mb=None, vae=None,
-               generator=resized_cv_frame_gen, format='None',  **kwargs):
-    if 'force_size' in kwargs:
-        kwargs.pop('force_size')
-        logger.warn("force_size has been removed. Did you reload the webpage after updating?")
-    format = get_format(format)
-    kwargs['video'] = strip_path(kwargs['video'])
-    if vae is not None:
-        downscale_ratio = getattr(vae, "downscale_ratio", 8)
-    else:
-        downscale_ratio = format.get('dim', (1,))[0]
+def _batched(iterable, n: int):
+    it = iter(iterable)
+    while chunk := tuple(itertools.islice(it, n)):
+        yield chunk
+
+
+# ---------------------------------------------------------------------------
+# VAE encode helper
+# ---------------------------------------------------------------------------
+
+def _batched_vae_encode(images, vae, frames_per_batch: int):
+    for batch in _batched(images, frames_per_batch):
+        image_batch = torch.from_numpy(np.array(batch))
+        yield from vae.encode(image_batch).numpy()
+
+
+# ---------------------------------------------------------------------------
+# Core load_video function
+# ---------------------------------------------------------------------------
+
+def load_video(
+    meta_batch=None,
+    unique_id=None,
+    memory_limit_mb: Optional[int] = None,
+    vae=None,
+    generator: Callable = resized_cv_frame_gen,
+    format: str = "None",
+    **kwargs,
+) -> Tuple[Any, int, Any, Dict]:
+    if "force_size" in kwargs:
+        kwargs.pop("force_size")
+        logger.warning("force_size has been removed; please reload the workflow.")
+
+    fmt = get_format(format)
+    kwargs["video"] = strip_path(kwargs["video"])
+
+    downscale_ratio = (
+        getattr(vae, "downscale_ratio", 8) if vae is not None
+        else fmt.get("dim", (1,))[0]
+    )
+
     if meta_batch is None or unique_id not in meta_batch.inputs:
-        gen = generator(meta_batch=meta_batch, unique_id=unique_id, downscale_ratio=downscale_ratio, **kwargs)
-        (width, height, fps, duration, total_frames, target_frame_time, yieldable_frames, new_width, new_height, alpha) = next(gen)
+        gen = generator(
+            meta_batch=meta_batch,
+            unique_id=unique_id,
+            downscale_ratio=downscale_ratio,
+            **kwargs,
+        )
+        (width, height, fps, duration,
+         total_frames, target_frame_time,
+         yieldable_frames, new_width, new_height, alpha) = next(gen)
 
         if meta_batch is not None:
-            meta_batch.inputs[unique_id] = (gen, width, height, fps, duration, total_frames, target_frame_time, yieldable_frames, new_width, new_height, alpha)
+            meta_batch.inputs[unique_id] = (
+                gen, width, height, fps, duration,
+                total_frames, target_frame_time,
+                yieldable_frames, new_width, new_height, alpha,
+            )
             if yieldable_frames:
                 meta_batch.total_frames = min(meta_batch.total_frames, yieldable_frames)
-
     else:
-        (gen, width, height, fps, duration, total_frames, target_frame_time, yieldable_frames, new_width, new_height, alpha) = meta_batch.inputs[unique_id]
+        (gen, width, height, fps, duration,
+         total_frames, target_frame_time,
+         yieldable_frames, new_width, new_height, alpha) = meta_batch.inputs[unique_id]
 
-    memory_limit = None
+    # Memory budget
     if memory_limit_mb is not None:
         memory_limit = memory_limit_mb * 2 ** 20
     else:
         try:
-            memory_limit = (psutil.virtual_memory().available + psutil.swap_memory().free) - 2 ** 27
-        except:
-            logger.warn("Failed to calculate available memory. Memory load limit has been disabled")
+            memory_limit = (
+                psutil.virtual_memory().available + psutil.swap_memory().free
+            ) - 2 ** 27
+        except Exception:
+            logger.warning("Could not determine available memory; limit disabled.")
             memory_limit = BIGMAX
+
     if vae is not None:
-        max_loadable_frames = int(memory_limit//(width*height*3*(4+4+1/10)))
+        max_loadable = int(memory_limit // (width * height * 3 * (4 + 4 + 0.1)))
     else:
-        max_loadable_frames = int(memory_limit//(width*height*3*(.1)))
+        max_loadable = int(memory_limit // (width * height * 3 * 0.1))
+
     if meta_batch is not None:
-        if 'frames' in format:
-            if meta_batch.frames_per_batch % format['frames'][0] != format['frames'][1]:
-                error = (meta_batch.frames_per_batch - format['frames'][1]) % format['frames'][0]
-                suggested = meta_batch.frames_per_batch - error
-                if error > format['frames'][0] / 2:
-                    suggested += format['frames'][0]
-                raise RuntimeError(f"The chosen frames per batch is incompatible with the selected format. Try {suggested}")
-        if meta_batch.frames_per_batch > max_loadable_frames:
-            raise RuntimeError(f"Meta Batch set to {meta_batch.frames_per_batch} frames but only {max_loadable_frames} can fit in memory")
+        if "frames" in fmt:
+            div, mod = fmt["frames"][:2]
+            if meta_batch.frames_per_batch % div != mod:
+                err = (meta_batch.frames_per_batch - mod) % div
+                suggested = meta_batch.frames_per_batch - err
+                if err > div / 2:
+                    suggested += div
+                raise RuntimeError(
+                    f"Frames per batch is incompatible with the selected format. Try {suggested}."
+                )
+        if meta_batch.frames_per_batch > max_loadable:
+            raise RuntimeError(
+                f"Meta batch is {meta_batch.frames_per_batch} frames "
+                f"but only {max_loadable} fit in memory."
+            )
         gen = itertools.islice(gen, meta_batch.frames_per_batch)
     else:
         original_gen = gen
-        gen = itertools.islice(gen, max_loadable_frames)
-    frames_per_batch = (1920 * 1080 * 16) // (width * height) or 1
+        gen = itertools.islice(gen, max_loadable)
+
+    frames_per_batch_vae = (1920 * 1080 * 16) // (width * height) or 1
+
     if vae is not None:
-        gen = batched_vae_encode(gen, vae, frames_per_batch)
-        vw, vh = new_width // downscale_ratio, new_height // downscale_ratio
-        channels = getattr(vae, 'latent_channels', 4)
-        images = torch.from_numpy(np.fromiter(gen, np.dtype((np.float32, (channels, vh, vw)))))
+        gen = _batched_vae_encode(gen, vae, frames_per_batch_vae)
+        vw = new_width // downscale_ratio
+        vh = new_height // downscale_ratio
+        channels = getattr(vae, "latent_channels", 4)
+        images = torch.from_numpy(
+            np.fromiter(gen, np.dtype((np.float32, (channels, vh, vw))))
+        )
     else:
-        images = torch.from_numpy(np.fromiter(gen, np.dtype((np.float32, (new_height, new_width, 4 if alpha else 3)))))
-    if meta_batch is None and memory_limit is not None:
+        images = torch.from_numpy(
+            np.fromiter(gen, np.dtype((np.float32, (new_height, new_width, 4 if alpha else 3))))
+        )
+
+    if meta_batch is None:
         try:
             next(original_gen)
-            raise RuntimeError(f"Memory limit hit after loading {len(images)} frames. Stopping execution.")
+            raise RuntimeError(
+                f"Memory limit hit after loading {len(images)} frames. Stopping execution."
+            )
         except StopIteration:
             pass
+
     if len(images) == 0:
-        raise RuntimeError("No frames generated")
-    if 'frames' in format and len(images) % format['frames'][0] != format['frames'][1]:
-        err_msg = f"The number of frames loaded {len(images)}, does not match the requirements of the currently selected format."
-        if len(format['frames']) > 2 and format['frames'][2]:
-            raise RuntimeError(err_msg)
-        div, mod = format['frames'][:2]
-        frames = (len(images) - mod) // div * div + mod
-        images = images[:frames]
-    if 'start_time' in kwargs:
-        start_time = kwargs['start_time']
-    else:
-        start_time = kwargs['skip_first_frames'] * target_frame_time
-    target_frame_time *= kwargs.get('select_every_nth', 1)
-    audio = lazy_get_audio(kwargs['video'], start_time, kwargs['frame_load_cap']*target_frame_time)
+        raise RuntimeError("No frames were generated from the video.")
+
+    if "frames" in fmt:
+        div, mod = fmt["frames"][:2]
+        if len(images) % div != mod:
+            msg = f"Loaded {len(images)} frames, which is incompatible with the selected format."
+            if len(fmt["frames"]) > 2 and fmt["frames"][2]:
+                raise RuntimeError(msg)
+            frames = (len(images) - mod) // div * div + mod
+            images = images[:frames]
+
+    start_time = kwargs.get(
+        "start_time",
+        kwargs.get("skip_first_frames", 0) * target_frame_time,
+    )
+    target_frame_time *= kwargs.get("select_every_nth", 1)
+
+    audio = lazy_get_audio(
+        kwargs["video"],
+        start_time,
+        kwargs.get("frame_load_cap", 0) * target_frame_time,
+    )
     video_info = {
         "source_fps": fps,
         "source_frame_count": total_frames,
         "source_duration": duration,
         "source_width": width,
         "source_height": height,
-        "loaded_fps": 1/target_frame_time,
+        "loaded_fps": 1 / target_frame_time,
         "loaded_frame_count": len(images),
         "loaded_duration": len(images) * target_frame_time,
         "loaded_width": new_width,
         "loaded_height": new_height,
     }
-    if vae is None:
-        return (images, len(images), audio, video_info)
-    else:
-        return ({"samples": images}, len(images), audio, video_info)
 
+    if vae is None:
+        return images, len(images), audio, video_info
+    return {"samples": images}, len(images), audio, video_info
+
+
+# ---------------------------------------------------------------------------
+# ComfyUI nodes
+# ---------------------------------------------------------------------------
 
 class LoadVideoUpload:
     @classmethod
     def INPUT_TYPES(cls):
         input_dir = folder_paths.get_input_directory()
-        files = []
-        for f in os.listdir(input_dir):
-            if os.path.isfile(os.path.join(input_dir, f)):
-                file_parts = f.split('.')
-                if len(file_parts) > 1 and (file_parts[-1].lower() in video_extensions):
-                    files.append(f)
-        return {"required": {
-                    "video": (sorted(files),),
-                    "force_rate": (floatOrInt, {"default": 0, "min": 0, "max": 60, "step": 1, "disable": 0}),
-                    "custom_width": ("INT", {"default": 0, "min": 0, "max": DIMMAX, 'disable': 0}),
-                    "custom_height": ("INT", {"default": 0, "min": 0, "max": DIMMAX, 'disable': 0}),
-                    "frame_load_cap": ("INT", {"default": 0, "min": 0, "max": BIGMAX, "step": 1, "disable": 0}),
-                    "skip_first_frames": ("INT", {"default": 0, "min": 0, "max": BIGMAX, "step": 1}),
-                    "select_every_nth": ("INT", {"default": 1, "min": 1, "max": BIGMAX, "step": 1}),
-                    },
-                "optional": {
-                    "meta_batch": ("VHS_BatchManager",),
-                    "vae": ("VAE",),
-                     "format": get_load_formats(),
-                },
-                "hidden": {
-                    "force_size": "STRING",
-                    "unique_id": "UNIQUE_ID"
-                },
-                }
-
-    CATEGORY = "Long V2V"
-
-    RETURN_TYPES = (imageOrLatent, "INT", "AUDIO", "VHS_VIDEOINFO")
-    RETURN_NAMES = ("IMAGE", "frame_count", "audio", "video_info")
-
-    FUNCTION = "load_video"
-
-    def load_video(self, **kwargs):
-        kwargs['video'] = folder_paths.get_annotated_filepath(strip_path(kwargs['video']))
-        return load_video(**kwargs)
-
-    @classmethod
-    def IS_CHANGED(cls, video, **kwargs):
-        image_path = folder_paths.get_annotated_filepath(video)
-        return calculate_file_hash(image_path)
-
-    @classmethod
-    def VALIDATE_INPUTS(cls, video):
-        if not folder_paths.exists_annotated_filepath(video):
-            return "Invalid video file: {}".format(video)
-        return True
-
-
-class LoadVideoPath:
-    @classmethod
-    def INPUT_TYPES(cls):
+        files = [
+            f for f in os.listdir(input_dir)
+            if os.path.isfile(os.path.join(input_dir, f))
+            and f.rsplit(".", 1)[-1].lower() in video_extensions
+        ]
         return {
             "required": {
-                "video": ("STRING", {"placeholder": "X://insert/path/here.mp4", "vhs_path_extensions": video_extensions}),
+                "video": (sorted(files),),
                 "force_rate": (floatOrInt, {"default": 0, "min": 0, "max": 60, "step": 1, "disable": 0}),
-                "custom_width": ("INT", {"default": 0, "min": 0, "max": DIMMAX, 'disable': 0}),
-                "custom_height": ("INT", {"default": 0, "min": 0, "max": DIMMAX, 'disable': 0}),
+                "custom_width": ("INT", {"default": 0, "min": 0, "max": DIMMAX, "disable": 0}),
+                "custom_height": ("INT", {"default": 0, "min": 0, "max": DIMMAX, "disable": 0}),
                 "frame_load_cap": ("INT", {"default": 0, "min": 0, "max": BIGMAX, "step": 1, "disable": 0}),
                 "skip_first_frames": ("INT", {"default": 0, "min": 0, "max": BIGMAX, "step": 1}),
                 "select_every_nth": ("INT", {"default": 1, "min": 1, "max": BIGMAX, "step": 1}),
@@ -473,24 +590,61 @@ class LoadVideoPath:
                 "vae": ("VAE",),
                 "format": get_load_formats(),
             },
-            "hidden": {
-                "force_size": "STRING",
-                "unique_id": "UNIQUE_ID"
-            },
+            "hidden": {"force_size": "STRING", "unique_id": "UNIQUE_ID"},
         }
 
     CATEGORY = "Long V2V"
-
     RETURN_TYPES = (imageOrLatent, "INT", "AUDIO", "VHS_VIDEOINFO")
     RETURN_NAMES = ("IMAGE", "frame_count", "audio", "video_info")
-
     FUNCTION = "load_video"
 
     def load_video(self, **kwargs):
-        if kwargs['video'] is None or validate_path(kwargs['video']) != True:
-            raise Exception("video is not a valid path: " + kwargs['video'])
-        if is_url(kwargs['video']):
-            kwargs['video'] = try_download_video(kwargs['video']) or kwargs['video']
+        kwargs["video"] = folder_paths.get_annotated_filepath(strip_path(kwargs["video"]))
+        return load_video(**kwargs)
+
+    @classmethod
+    def IS_CHANGED(cls, video, **kwargs):
+        return calculate_file_hash(folder_paths.get_annotated_filepath(video))
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, video):
+        if not folder_paths.exists_annotated_filepath(video):
+            return f"Invalid video file: {video}"
+        return True
+
+
+class LoadVideoPath:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "video": ("STRING", {"placeholder": "X://path/to/video.mp4",
+                                     "vhs_path_extensions": video_extensions}),
+                "force_rate": (floatOrInt, {"default": 0, "min": 0, "max": 60, "step": 1, "disable": 0}),
+                "custom_width": ("INT", {"default": 0, "min": 0, "max": DIMMAX, "disable": 0}),
+                "custom_height": ("INT", {"default": 0, "min": 0, "max": DIMMAX, "disable": 0}),
+                "frame_load_cap": ("INT", {"default": 0, "min": 0, "max": BIGMAX, "step": 1, "disable": 0}),
+                "skip_first_frames": ("INT", {"default": 0, "min": 0, "max": BIGMAX, "step": 1}),
+                "select_every_nth": ("INT", {"default": 1, "min": 1, "max": BIGMAX, "step": 1}),
+            },
+            "optional": {
+                "meta_batch": ("VHS_BatchManager",),
+                "vae": ("VAE",),
+                "format": get_load_formats(),
+            },
+            "hidden": {"force_size": "STRING", "unique_id": "UNIQUE_ID"},
+        }
+
+    CATEGORY = "Long V2V"
+    RETURN_TYPES = (imageOrLatent, "INT", "AUDIO", "VHS_VIDEOINFO")
+    RETURN_NAMES = ("IMAGE", "frame_count", "audio", "video_info")
+    FUNCTION = "load_video"
+
+    def load_video(self, **kwargs):
+        if not kwargs.get("video") or validate_path(kwargs["video"]) is not True:
+            raise ValueError(f"Not a valid video path: {kwargs.get('video')}")
+        if is_url(kwargs["video"]):
+            kwargs["video"] = try_download_video(kwargs["video"]) or kwargs["video"]
         return load_video(**kwargs)
 
     @classmethod
@@ -506,57 +660,51 @@ class LoadVideoFFmpegUpload:
     @classmethod
     def INPUT_TYPES(cls):
         input_dir = folder_paths.get_input_directory()
-        files = []
-        for f in os.listdir(input_dir):
-            if os.path.isfile(os.path.join(input_dir, f)):
-                file_parts = f.split('.')
-                if len(file_parts) > 1 and (file_parts[-1].lower() in video_extensions):
-                    files.append(f)
-        return {"required": {
-                    "video": (sorted(files),),
-                    "force_rate": (floatOrInt, {"default": 0, "min": 0, "max": 60, "step": 1, "disable": 0}),
-                    "custom_width": ("INT", {"default": 0, "min": 0, "max": DIMMAX, 'disable': 0}),
-                    "custom_height": ("INT", {"default": 0, "min": 0, "max": DIMMAX, 'disable': 0}),
-                    "frame_load_cap": ("INT", {"default": 0, "min": 0, "max": BIGMAX, "step": 1, "disable": 0}),
-                    "start_time": ("FLOAT", {"default": 0, "min": 0, "max": BIGMAX, "step": .001, "widgetType": "VHSTIMESTAMP"}),
-                    },
-                "optional": {
-                    "meta_batch": ("VHS_BatchManager",),
-                    "vae": ("VAE",),
-                     "format": get_load_formats(),
-                },
-                "hidden": {
-                    "force_size": "STRING",
-                    "unique_id": "UNIQUE_ID"
-
-                },
-                }
+        files = [
+            f for f in os.listdir(input_dir)
+            if os.path.isfile(os.path.join(input_dir, f))
+            and f.rsplit(".", 1)[-1].lower() in video_extensions
+        ]
+        return {
+            "required": {
+                "video": (sorted(files),),
+                "force_rate": (floatOrInt, {"default": 0, "min": 0, "max": 60, "step": 1, "disable": 0}),
+                "custom_width": ("INT", {"default": 0, "min": 0, "max": DIMMAX, "disable": 0}),
+                "custom_height": ("INT", {"default": 0, "min": 0, "max": DIMMAX, "disable": 0}),
+                "frame_load_cap": ("INT", {"default": 0, "min": 0, "max": BIGMAX, "step": 1, "disable": 0}),
+                "start_time": ("FLOAT", {"default": 0, "min": 0, "max": BIGMAX, "step": 0.001,
+                                         "widgetType": "VHSTIMESTAMP"}),
+            },
+            "optional": {
+                "meta_batch": ("VHS_BatchManager",),
+                "vae": ("VAE",),
+                "format": get_load_formats(),
+            },
+            "hidden": {"force_size": "STRING", "unique_id": "UNIQUE_ID"},
+        }
 
     CATEGORY = "Long V2V"
-
     RETURN_TYPES = (imageOrLatent, "MASK", "AUDIO", "VHS_VIDEOINFO")
     RETURN_NAMES = ("IMAGE", "mask", "audio", "video_info")
-
     FUNCTION = "load_video"
 
     def load_video(self, **kwargs):
-        kwargs['video'] = folder_paths.get_annotated_filepath(strip_path(kwargs['video']))
+        kwargs["video"] = folder_paths.get_annotated_filepath(strip_path(kwargs["video"]))
         image, _, audio, video_info = load_video(**kwargs, generator=ffmpeg_frame_generator)
         if isinstance(image, dict):
-            return (image, None, audio, video_info)
+            return image, None, audio, video_info
         if image.size(3) == 4:
-            return (image[:, :, :, :3], 1 - image[:, :, :, 3], audio, video_info)
-        return (image, torch.zeros(image.size(0), 64, 64, device="cpu"), audio, video_info)
+            return image[:, :, :, :3], 1 - image[:, :, :, 3], audio, video_info
+        return image, torch.zeros(image.size(0), 64, 64), audio, video_info
 
     @classmethod
     def IS_CHANGED(cls, video, **kwargs):
-        image_path = folder_paths.get_annotated_filepath(video)
-        return calculate_file_hash(image_path)
+        return calculate_file_hash(folder_paths.get_annotated_filepath(video))
 
     @classmethod
     def VALIDATE_INPUTS(cls, video):
         if not folder_paths.exists_annotated_filepath(video):
-            return "Invalid video file: {}".format(video)
+            return f"Invalid video file: {video}"
         return True
 
 
@@ -565,42 +713,39 @@ class LoadVideoFFmpegPath:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "video": ("STRING", {"placeholder": "X://insert/path/here.mp4", "vhs_path_extensions": video_extensions}),
+                "video": ("STRING", {"placeholder": "X://path/to/video.mp4",
+                                     "vhs_path_extensions": video_extensions}),
                 "force_rate": (floatOrInt, {"default": 0, "min": 0, "max": 60, "step": 1, "disable": 0}),
-                "custom_width": ("INT", {"default": 0, "min": 0, "max": DIMMAX, 'disable': 0}),
-                "custom_height": ("INT", {"default": 0, "min": 0, "max": DIMMAX, 'disable': 0}),
+                "custom_width": ("INT", {"default": 0, "min": 0, "max": DIMMAX, "disable": 0}),
+                "custom_height": ("INT", {"default": 0, "min": 0, "max": DIMMAX, "disable": 0}),
                 "frame_load_cap": ("INT", {"default": 0, "min": 0, "max": BIGMAX, "step": 1, "disable": 0}),
-                "start_time": ("FLOAT", {"default": 0, "min": 0, "max": BIGMAX, "step": .001, "widgetType": "VHSTIMESTAMP"}),
+                "start_time": ("FLOAT", {"default": 0, "min": 0, "max": BIGMAX, "step": 0.001,
+                                         "widgetType": "VHSTIMESTAMP"}),
             },
             "optional": {
                 "meta_batch": ("VHS_BatchManager",),
                 "vae": ("VAE",),
                 "format": get_load_formats(),
             },
-            "hidden": {
-                "force_size": "STRING",
-                "unique_id": "UNIQUE_ID"
-            },
+            "hidden": {"force_size": "STRING", "unique_id": "UNIQUE_ID"},
         }
 
     CATEGORY = "Long V2V"
-
     RETURN_TYPES = (imageOrLatent, "MASK", "AUDIO", "VHS_VIDEOINFO")
     RETURN_NAMES = ("IMAGE", "mask", "audio", "video_info")
-
     FUNCTION = "load_video"
 
     def load_video(self, **kwargs):
-        if kwargs['video'] is None or validate_path(kwargs['video']) != True:
-            raise Exception("video is not a valid path: " + kwargs['video'])
-        if is_url(kwargs['video']):
-            kwargs['video'] = try_download_video(kwargs['video']) or kwargs['video']
+        if not kwargs.get("video") or validate_path(kwargs["video"]) is not True:
+            raise ValueError(f"Not a valid video path: {kwargs.get('video')}")
+        if is_url(kwargs["video"]):
+            kwargs["video"] = try_download_video(kwargs["video"]) or kwargs["video"]
         image, _, audio, video_info = load_video(**kwargs, generator=ffmpeg_frame_generator)
         if isinstance(image, dict):
-            return (image, None, audio, video_info)
+            return image, None, audio, video_info
         if image.size(3) == 4:
-            return (image[:, :, :, :3], 1 - image[:, :, :, 3], audio, video_info)
-        return (image, torch.zeros(image.size(0), 64, 64, device="cpu"), audio, video_info)
+            return image[:, :, :, :3], 1 - image[:, :, :, 3], audio, video_info
+        return image, torch.zeros(image.size(0), 64, 64), audio, video_info
 
     @classmethod
     def IS_CHANGED(cls, video, **kwargs):
@@ -616,37 +761,31 @@ class LoadImagePath:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "image": ("STRING", {"placeholder": "X://insert/path/here.png", "vhs_path_extensions": list(FolderOfImages.IMG_EXTENSIONS)}),
-                "custom_width": ("INT", {"default": 0, "min": 0, "max": DIMMAX, "step": 8, 'disable': 0}),
-                "custom_height": ("INT", {"default": 0, "min": 0, "max": DIMMAX, "step": 8, 'disable': 0}),
+                "image": ("STRING", {"placeholder": "X://path/to/image.png",
+                                     "vhs_path_extensions": list(FolderOfImages.IMG_EXTENSIONS)}),
+                "custom_width": ("INT", {"default": 0, "min": 0, "max": DIMMAX, "step": 8, "disable": 0}),
+                "custom_height": ("INT", {"default": 0, "min": 0, "max": DIMMAX, "step": 8, "disable": 0}),
             },
-            "optional": {
-                "vae": ("VAE",),
-            },
-            "hidden": {
-                "force_size": "STRING",
-            },
+            "optional": {"vae": ("VAE",)},
+            "hidden": {"force_size": "STRING"},
         }
 
     CATEGORY = "Long V2V"
-
     RETURN_TYPES = (imageOrLatent, "MASK")
     RETURN_NAMES = ("IMAGE", "mask")
-
     FUNCTION = "load_image"
 
     def load_image(self, **kwargs):
-        if kwargs['image'] is None or validate_path(kwargs['image']) != True:
-            raise Exception("image is not a valid path: " + kwargs['image'])
-        kwargs.update({'video': kwargs['image'], 'force_rate': 0, 'frame_load_cap': 0,
-                      'start_time': 0})
-        kwargs.pop('image')
+        if not kwargs.get("image") or validate_path(kwargs["image"]) is not True:
+            raise ValueError(f"Not a valid image path: {kwargs.get('image')}")
+        kwargs.update({"video": kwargs.pop("image"), "force_rate": 0,
+                       "frame_load_cap": 0, "start_time": 0})
         image, _, _, _ = load_video(**kwargs, generator=ffmpeg_frame_generator)
         if isinstance(image, dict):
-            return (image, None)
+            return image, None
         if image.size(3) == 4:
-            return (image[:, :, :, :3], 1 - image[:, :, :, 3])
-        return (image, torch.zeros(image.size(0), 64, 64, device="cpu"))
+            return image[:, :, :, :3], 1 - image[:, :, :, 3]
+        return image, torch.zeros(image.size(0), 64, 64)
 
     @classmethod
     def IS_CHANGED(cls, image, **kwargs):
@@ -657,16 +796,10 @@ class LoadImagePath:
         return validate_path(image, allow_none=True)
 
 
-import torch
-import gc
-import os
-import comfy.model_management
-
-
 class LoadVideoSingleton:
     """
-    Loads a SINGLE video file into a tensor.
-    Includes aggressive garbage collection between sequential executions.
+    Loads a single video file into a tensor using Decord.
+    Includes aggressive GC between executions to prevent VRAM/RAM leaks.
     """
 
     @classmethod
@@ -681,9 +814,9 @@ class LoadVideoSingleton:
     RETURN_TYPES = ("IMAGE", "INT", "INT")
     RETURN_NAMES = ("images", "frame_count", "fps")
     FUNCTION = "load_video_safe"
-    CATEGORY = "Video/Loaders"
+    CATEGORY = "Long V2V/Loaders"
 
-    def load_video_safe(self, video_path, frame_limit):
+    def load_video_safe(self, video_path: str, frame_limit: int):
         comfy.model_management.soft_empty_cache()
         gc.collect()
         if torch.cuda.is_available():
@@ -693,46 +826,38 @@ class LoadVideoSingleton:
             except Exception:
                 pass
 
-        print(f"[Memory Guard] Memory sanitized. Loading: {os.path.basename(video_path)}")
-
         if not os.path.exists(video_path):
-            raise FileNotFoundError(f"Chunk file missing: {video_path}")
+            raise FileNotFoundError(f"Video file not found: {video_path}")
 
         try:
             import decord
-            decord.bridge.set_bridge('torch')
-
+            decord.bridge.set_bridge("torch")
             vr = decord.VideoReader(video_path)
 
-            total_frames = len(vr)
-            if frame_limit > 0 and frame_limit < total_frames:
-                total_frames = frame_limit
+            total = len(vr)
+            if frame_limit > 0:
+                total = min(total, frame_limit)
 
             sample = vr[0]
-            if sample.ndim == 3:
-                height = sample.shape[1]
-                width = sample.shape[2]
-            else:
-                raise RuntimeError("Unsupported frame shape from Decord")
+            if sample.ndim != 3:
+                raise RuntimeError(f"Unexpected frame shape: {sample.shape}")
 
-            bytes_per_frame = width * height * 3 * 4
-            est_size_gb = (bytes_per_frame * total_frames) / (1024 ** 3)
-            print(f"[Memory Guard] Estimated RAM usage ~ {est_size_gb:.2f} GB")
+            est_gb = (sample.shape[1] * sample.shape[2] * 3 * 4 * total) / (1024 ** 3)
+            logger.info(f"[LoadVideoSingleton] ~{est_gb:.2f} GB for {total} frames")
 
-            idxs = list(range(total_frames))
-            tensor_batch = vr.get_batch(idxs)
-
+            tensor_batch = vr.get_batch(list(range(total)))
             images = tensor_batch.float().div_(255.0)
-
             fps = int(round(vr.get_avg_fps()))
 
-            del sample
-            del tensor_batch
-            del vr
+            del sample, tensor_batch, vr
             gc.collect()
 
-        except Exception as e:
-            print(f"[LoadVideoSingleton] Failed to load: {e}")
-            raise
+        except ImportError:
+            raise RuntimeError(
+                "decord is required for LoadVideoSingleton.  "
+                "Install it with: pip install decord"
+            )
 
-        return (images, total_frames, fps)
+        return images, total, fps
+
+

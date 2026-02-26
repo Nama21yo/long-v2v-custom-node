@@ -1,62 +1,105 @@
-import os
+"""
+Video Merger node for Long-V2V.
+
+Merges a directory of video chunks produced by FrameByFrameVideoProcessor
+into a single video file, with optional overlap trimming and audio muxing.
+"""
+
 import glob
+import os
 import subprocess
-from typing import Tuple, Optional
+from typing import Optional, Tuple
+
 import folder_paths
-from .utils import ffmpeg_path, strip_path, validate_path, ENCODE_ARGS
+from .utils import ENCODE_ARGS, ffmpeg_path, strip_path, validate_path
 
 
 class VideoMerger:
     """
-    Merges multiple video files from a directory into a single video with optional trimming and audio.
-    Perfect for combining frame-by-frame processed video chunks.
+    Combine multiple MP4 chunks from a folder into one video.
+
+    Overlap trimming
+    ----------------
+    When overlap_frames > 0 the overlap is split evenly:
+      - half cut from the END of chunk A
+      - half cut from the START of chunk B
+    This removes duplicate / blended frames that arise from sliding-window
+    V2V workflows.
     """
 
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "folder_path": ("STRING", {
-                    "default": "longform_cache_processed/my_project",
-                    "placeholder": "output/my_project",
-                    "tooltip": "Relative path to folder containing MP4 files (relative to output directory)"
-                }),
-                "output_filename": ("STRING", {
-                    "default": "merged_video",
-                    "tooltip": "Name for the final merged video (without extension)"
-                }),
-                "fps": ("INT", {
-                    "default": 30,
-                    "min": 1,
-                    "max": 120,
-                    "step": 1,
-                    "tooltip": "Frame rate for trimming calculations"
-                }),
-                "chunk_size": ("INT", {
-                    "default": 60,
-                    "min": 1,
-                    "max": 1000,
-                    "step": 1,
-                    "tooltip": "Original size of each video chunk in frames"
-                }),
-                "overlap_frames": ("INT", {
-                    "default": 0,
-                    "min": 0,
-                    "max": 100,
-                    "step": 1,
-                    "tooltip": "Total overlapping frames. Will be split evenly (half cut from end of clip A, half from start of clip B)"
-                }),
+                "folder_path": (
+                    "STRING",
+                    {
+                        "default": "longform_cache_processed/my_project",
+                        "placeholder": "output/my_project",
+                        "tooltip": (
+                            "Relative path to folder containing MP4 files "
+                            "(relative to the ComfyUI output directory)"
+                        ),
+                    },
+                ),
+                "output_filename": (
+                    "STRING",
+                    {
+                        "default": "merged_video",
+                        "tooltip": "Name for the merged video (without .mp4 extension)",
+                    },
+                ),
+                "fps": (
+                    "INT",
+                    {
+                        "default": 30,
+                        "min": 1,
+                        "max": 120,
+                        "step": 1,
+                        "tooltip": "Frame rate used for trimming timestamp calculations",
+                    },
+                ),
+                "chunk_size": (
+                    "INT",
+                    {
+                        "default": 60,
+                        "min": 1,
+                        "max": 1000,
+                        "step": 1,
+                        "tooltip": "Number of frames in each processed chunk",
+                    },
+                ),
+                "overlap_frames": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 100,
+                        "step": 1,
+                        "tooltip": (
+                            "Total overlapping frames between adjacent chunks. "
+                            "Split evenly: half cut from end of clip A, "
+                            "half cut from start of clip B."
+                        ),
+                    },
+                ),
             },
             "optional": {
-                "audio_source": ("STRING", {
-                    "default": "",
-                    "placeholder": "input/audio.mp4",
-                    "tooltip": "Path to audio file (leave empty for silent video)"
-                }),
-                "save_output": ("BOOLEAN", {
-                    "default": True,
-                    "tooltip": "Save to output directory (False = temp directory)"
-                }),
+                "audio_source": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "placeholder": "input/original_audio.mp4",
+                        "tooltip": "Path to audio file to add (leave empty for silent output)",
+                    },
+                ),
+                "save_output": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "True = save to output dir, False = save to temp dir",
+                    },
+                ),
             },
         }
 
@@ -65,6 +108,10 @@ class VideoMerger:
     FUNCTION = "merge_videos"
     CATEGORY = "Long V2V"
     OUTPUT_NODE = True
+
+    # ------------------------------------------------------------------
+    # Main execution
+    # ------------------------------------------------------------------
 
     def merge_videos(
         self,
@@ -76,24 +123,12 @@ class VideoMerger:
         audio_source: str = "",
         save_output: bool = True,
     ) -> Tuple[str, Tuple]:
-        """
-        Merge multiple video files from a directory into a single video.
-
-        Args:
-            folder_path: Relative path to folder containing videos
-            output_filename: Name for output file (without extension)
-            fps: Frame rate for trimming calculations
-            chunk_size: Original frames per chunk
-            overlap_frames: Total overlap (split evenly between clips)
-            audio_source: Optional audio file path
-            save_output: Save to output vs temp directory
-
-        Returns:
-            Tuple of (path to merged video, VHS_FILENAMES object)
-        """
 
         if ffmpeg_path is None:
-            raise RuntimeError("FFmpeg is required for Video Merger. Please install FFmpeg.")
+            raise RuntimeError(
+                "FFmpeg is required by Video Merger. "
+                "Please install FFmpeg and make sure it is on your PATH."
+            )
 
         output_dir = (
             folder_paths.get_output_directory()
@@ -108,160 +143,130 @@ class VideoMerger:
             raise FileNotFoundError(f"Folder not found: {input_dir}")
 
         files = sorted(glob.glob(os.path.join(input_dir, "*.mp4")))
-
         if not files:
             raise FileNotFoundError(f"No MP4 files found in: {input_dir}")
 
-        print(f"[VideoMerger] Found {len(files)} video files to merge")
+        print(f"[VideoMerger] Found {len(files)} chunk(s) to merge")
 
-        temp_video = os.path.join(output_dir, f"{output_filename}_temp.mp4")
-        final_output = os.path.join(output_dir, f"{output_filename}.mp4")
-        list_file = os.path.join(input_dir, "concat_list.txt")
+        temp_video  = os.path.join(output_dir, f"{output_filename}_temp.mp4")
+        final_video = os.path.join(output_dir, f"{output_filename}.mp4")
+        list_file   = os.path.join(input_dir, "_concat_list.txt")
 
-        self._create_concat_list(
-            files, list_file, fps, chunk_size, overlap_frames
-        )
+        self._write_concat_list(files, list_file, fps, chunk_size, overlap_frames)
+        self._run_concat(list_file, temp_video)
 
-        print(f"[VideoMerger] Merging videos...")
-        self._concat_videos(list_file, temp_video)
-
-        if audio_source and audio_source.strip():
-            audio_path = self._resolve_audio_path(audio_source)
-            if audio_path and os.path.exists(audio_path):
-                print(f"[VideoMerger] Adding audio from: {audio_path}")
-                self._add_audio(temp_video, audio_path, final_output)
-            else:
-                print(f"[VideoMerger] Audio file not found, saving without audio")
-                if os.path.exists(final_output):
-                    os.remove(final_output)
-                os.rename(temp_video, final_output)
+        resolved_audio = self._resolve_audio(audio_source)
+        if resolved_audio:
+            print(f"[VideoMerger] Muxing audio from: {resolved_audio}")
+            self._mux_audio(temp_video, resolved_audio, final_video)
         else:
-            print(f"[VideoMerger] No audio source specified")
-            if os.path.exists(final_output):
-                os.remove(final_output)
-            os.rename(temp_video, final_output)
+            if audio_source.strip():
+                print("[VideoMerger] Audio file not found; saving without audio")
+            if os.path.exists(final_video):
+                os.remove(final_video)
+            os.rename(temp_video, final_video)
 
-        if os.path.exists(list_file):
-            os.remove(list_file)
-        if os.path.exists(temp_video) and temp_video != final_output:
-            os.remove(temp_video)
+        # Clean up temporary files
+        for path in (list_file, temp_video):
+            if os.path.exists(path) and path != final_video:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
-        print(f"[VideoMerger] Merge complete: {final_output}")
+        print(f"[VideoMerger] Done: {final_video}")
+        return final_video, (save_output, [final_video])
 
-        vhs_filenames = (save_output, [final_output])
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
 
-        return (final_output, vhs_filenames)
-
-    def _create_concat_list(
+    def _write_concat_list(
         self,
         files: list,
         list_file: str,
         fps: int,
         chunk_size: int,
-        overlap_frames: int
+        overlap_frames: int,
     ) -> None:
         """
-        Create FFmpeg concat demuxer file with intelligent overlap trimming.
+        Generate an FFmpeg concat-demuxer file.
 
-        The overlap is split evenly:
-        - Half removed from END of previous clip
-        - Half removed from START of next clip
-
-        Example: overlap_frames=20 means 10 frames cut from each side.
+        For N chunks with overlap O the plan is:
+          chunk 0  : play from frame 0      to frame (chunk_size - O/2)
+          chunk 1+ : play from frame O/2    to frame (chunk_size - O/2)
+          last     : play from frame O/2    to end
         """
+        half = int(overlap_frames / 2)
+        if overlap_frames:
+            print(
+                f"[VideoMerger] Overlap trimming: removing {half} frames "
+                f"from each side of every seam"
+            )
 
-        half_overlap = int(overlap_frames / 2)
-
-        if overlap_frames > 0:
-            print(f"[VideoMerger] Merging {len(files)} files with {overlap_frames} frame overlap "
-                  f"(cutting {half_overlap} from end/start of each clip)")
-        else:
-            print(f"[VideoMerger] Merging {len(files)} files without overlap trimming")
-
-        with open(list_file, "w") as f:
-            for i, file_path in enumerate(files):
-                abs_path = os.path.abspath(file_path).replace("\\", "/")
+        with open(list_file, "w", encoding="utf-8") as f:
+            for i, fpath in enumerate(files):
+                abs_path = os.path.abspath(fpath).replace("\\", "/")
+                # Escape single quotes for the concat demuxer
                 abs_path = abs_path.replace("'", "'\\''")
 
                 f.write(f"file '{abs_path}'\n")
 
-                current_start_cut = 0
-                if i > 0:
-                    current_start_cut = half_overlap
-                    inpoint_timestamp = current_start_cut / fps
-                    f.write(f"inpoint {inpoint_timestamp:.3f}\n")
+                start_cut = half if i > 0 else 0
+
+                if start_cut > 0:
+                    f.write(f"inpoint {start_cut / fps:.3f}\n")
 
                 if i < len(files) - 1:
-                    frames_to_play = chunk_size - current_start_cut - half_overlap
-                    play_duration = frames_to_play / fps
-                    f.write(f"duration {play_duration:.3f}\n")
+                    play_frames = chunk_size - start_cut - half
+                    f.write(f"duration {play_frames / fps:.3f}\n")
 
-    def _concat_videos(self, list_file: str, output_path: str) -> None:
+    def _run_concat(self, list_file: str, output_path: str) -> None:
         cmd = [
-            ffmpeg_path,
-            "-y",
-            "-v", "error",
-            "-f", "concat",
-            "-safe", "0",
+            ffmpeg_path, "-y", "-v", "error",
+            "-f", "concat", "-safe", "0",
             "-i", list_file,
             "-c", "copy",
-            output_path
+            output_path,
         ]
-
         try:
             subprocess.run(cmd, check=True, capture_output=True)
-        except subprocess.CalledProcessError as e:
-            error_msg = e.stderr.decode(*ENCODE_ARGS) if e.stderr else "Unknown error"
-            raise RuntimeError(f"FFmpeg concatenation failed:\n{error_msg}")
+        except subprocess.CalledProcessError as exc:
+            err = exc.stderr.decode(*ENCODE_ARGS) if exc.stderr else "Unknown error"
+            raise RuntimeError(f"FFmpeg concat failed:\n{err}") from exc
 
-    def _add_audio(
-        self,
-        video_path: str,
-        audio_path: str,
-        output_path: str
-    ) -> None:
+    def _mux_audio(self, video: str, audio: str, output: str) -> None:
         cmd = [
-            ffmpeg_path,
-            "-y",
-            "-v", "error",
-            "-i", video_path,
-            "-i", audio_path,
+            ffmpeg_path, "-y", "-v", "error",
+            "-i", video,
+            "-i", audio,
             "-c:v", "copy",
             "-c:a", "aac",
             "-map", "0:v:0",
             "-map", "1:a:0",
             "-shortest",
-            output_path
+            output,
         ]
-
         try:
             subprocess.run(cmd, check=True, capture_output=True)
-        except subprocess.CalledProcessError as e:
-            error_msg = e.stderr.decode(*ENCODE_ARGS) if e.stderr else "Unknown error"
-            raise RuntimeError(f"FFmpeg audio muxing failed:\n{error_msg}")
+        except subprocess.CalledProcessError as exc:
+            err = exc.stderr.decode(*ENCODE_ARGS) if exc.stderr else "Unknown error"
+            raise RuntimeError(f"FFmpeg audio mux failed:\n{err}") from exc
 
-    def _resolve_audio_path(self, audio_source: str) -> Optional[str]:
-        audio_path = strip_path(audio_source)
-
-        if os.path.exists(audio_path):
-            return audio_path
-
-        input_dir = folder_paths.get_input_directory()
-        alt_path = os.path.join(input_dir, os.path.basename(audio_path))
-        if os.path.exists(alt_path):
-            return alt_path
-
-        rel_path = os.path.join(input_dir, audio_path)
-        if os.path.exists(rel_path):
-            return rel_path
-
+    def _resolve_audio(self, audio_source: str) -> Optional[str]:
+        if not audio_source or not audio_source.strip():
+            return None
+        path = strip_path(audio_source)
+        if os.path.exists(path):
+            return path
+        for base_dir in (
+            folder_paths.get_input_directory(),
+            folder_paths.get_output_directory(),
+        ):
+            candidate = os.path.join(base_dir, os.path.basename(path))
+            if os.path.exists(candidate):
+                return candidate
+            candidate2 = os.path.join(base_dir, path)
+            if os.path.exists(candidate2):
+                return candidate2
         return None
-
-
-NODE_CLASS_MAPPINGS = {
-    "VHS_VideoMerger": VideoMerger,
-}
-
-NODE_DISPLAY_NAME_MAPPINGS = {
-    "VHS_VideoMerger": "Video Merger",
-}

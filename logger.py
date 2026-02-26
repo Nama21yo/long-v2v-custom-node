@@ -21,7 +21,7 @@ class ColoredFormatter(logging.Formatter):
         return super().format(colored_record)
 
 
-logger = logging.getLogger("LongV2VCustomNode")
+logger = logging.getLogger("LongV2V")
 logger.propagate = False
 
 if not logger.handlers:
@@ -29,5 +29,4 @@ if not logger.handlers:
     handler.setFormatter(ColoredFormatter("[%(name)s] - %(levelname)s - %(message)s"))
     logger.addHandler(handler)
 
-loglevel = logging.INFO
-logger.setLevel(loglevel)
+logger.setLevel(logging.INFO)
